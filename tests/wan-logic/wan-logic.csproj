@@ -5,5 +5,6 @@
     <Compile Include="../../Backend/RouterDiscoveryControl.cs" Link="RouterDiscoveryControl.cs" />
     <Compile Include="../../Backend/WanIpOperations.cs" Link="WanIpOperations.cs" />
     <Compile Include="../../Backend/WlanAssociation.cs" Link="WlanAssociation.cs" />
+    <Compile Include="../../Backend/SsdpEvidence.cs" Link="SsdpEvidence.cs" />
   </ItemGroup>
 </Project>

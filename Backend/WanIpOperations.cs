@@ -86,7 +86,8 @@ internal static class WanIpOperations
     {
         if (!RouterDiscovery.IsCurrentTarget(target)) return WanActionResult.NotSent;
         var progress = new ConnectionProgress();
-        using var handler = BoundHandler(target, target.Gateway.ToString(), true, progress);
+        using var handler = RouterDiscovery.CreateGatewayHandler(target.ControlUri, target.DescriptionUri,
+            target.LocalAddress, target.Gateway, target.InterfaceIndex, () => RouterDiscovery.IsCurrentTarget(target), () => progress.Connected = true);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
         return await SendSoapAsync(client, target.ControlUri, target.ServiceType, action, () => progress.Connected).ConfigureAwait(false);
     }
@@ -144,7 +145,7 @@ internal static class WanIpOperations
     {
         try
         {
-            using var handler = BoundHandler(target, IpHost, false);
+            using var handler = BoundHandler(target, IpHost);
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
             using var response = await client.GetAsync("https://" + IpHost + "/", HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
@@ -159,7 +160,7 @@ internal static class WanIpOperations
     {
         try
         {
-            using var handler = BoundHandler(target, HealthHost, false);
+            using var handler = BoundHandler(target, HealthHost);
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
             using var response = await client.GetAsync("https://" + HealthHost + "/", HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
             // 403/429 and other HTTP statuses still demonstrate a TLS-valid response.
@@ -170,18 +171,17 @@ internal static class WanIpOperations
 
     private sealed class ConnectionProgress { internal bool Connected { get; set; } }
 
-    private static SocketsHttpHandler BoundHandler(WanControlTarget target, string allowedHost, bool router,
-        ConnectionProgress? progress = null)
+    private static SocketsHttpHandler BoundHandler(WanControlTarget target, string allowedHost)
     {
         return new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(4),
             ConnectCallback = async (context, token) =>
             {
                 if (!string.Equals(context.DnsEndPoint.Host, allowedHost, StringComparison.OrdinalIgnoreCase) ||
-                    (!router && context.DnsEndPoint.Port != 443) || !RouterDiscovery.IsCurrentTarget(target))
+                    context.DnsEndPoint.Port != 443 || !RouterDiscovery.IsCurrentTarget(target))
                     throw new InvalidOperationException();
-                var addresses = router ? new[] { target.Gateway } : await Dns.GetHostAddressesAsync(allowedHost, token).ConfigureAwait(false);
+                var addresses = await Dns.GetHostAddressesAsync(allowedHost, token).ConfigureAwait(false);
                 foreach (var address in addresses.Where(x => x.AddressFamily == AddressFamily.InterNetwork &&
-                    (router ? x.Equals(target.Gateway) : IsPublicIpv4(x)) && RouterDiscovery.UsesInterface(x, target.InterfaceIndex)))
+                    IsPublicIpv4(x) && RouterDiscovery.UsesInterface(x, target.InterfaceIndex)))
                 {
                     var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                     try
@@ -189,7 +189,6 @@ internal static class WanIpOperations
                         socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31, IPAddress.HostToNetworkOrder(target.InterfaceIndex));
                         socket.Bind(new IPEndPoint(target.LocalAddress, 0));
                         await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), token).ConfigureAwait(false);
-                        if (progress is not null) progress.Connected = true;
                         return new NetworkStream(socket, ownsSocket: true);
                     }
                     catch (Exception) { socket.Dispose(); }

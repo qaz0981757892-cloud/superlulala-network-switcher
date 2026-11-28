@@ -9,7 +9,7 @@ var syntheticGateway = IPAddress.Parse("192.0.2.1");
 static byte[] Packet(string location) => System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nLOCATION: " + location + "\r\n\r\n");
 if (RouterDiscovery.ParseLocation(Packet("http://192.0.2.1:1234/device.xml"), syntheticGateway) is null ||
     RouterDiscovery.ParseLocation(Packet("http://192.0.2.2/device.xml"), syntheticGateway) is not null ||
-    RouterDiscovery.ParseLocation(Packet("http://name.example/device.xml"), syntheticGateway) is not null ||
+    RouterDiscovery.ParseLocation(Packet("http://name.example/device.xml"), syntheticGateway) is null ||
     RouterDiscovery.ParseLocation(Packet("http://user@192.0.2.1/device.xml"), syntheticGateway) is not null)
     throw new Exception("設備描述必須限制於直接閘道。");
 var location = new Uri("http://192.0.2.1:1234/device.xml");

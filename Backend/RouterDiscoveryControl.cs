@@ -8,7 +8,7 @@ using System.Xml.Linq;
 namespace SuperLulala.Backend;
 
 internal sealed record WanControlTarget(Guid AdapterId, IPAddress LocalAddress, IPAddress Gateway,
-    int InterfaceIndex, Uri ControlUri, string ServiceType);
+    int InterfaceIndex, Uri ControlUri, string ServiceType, Uri DescriptionUri);
 internal sealed record WanDiscoveryResult(WanControlTarget? Target, string Explanation);
 internal sealed record WanServiceDescription(string ServiceType, Uri ScpdUri, Uri ControlUri);
 internal sealed record WanDiscoveryEvidence(int Locations, int Descriptions, int DescriptionFailures,
@@ -54,7 +54,7 @@ public static partial class RouterDiscovery
     internal static bool IsCurrentTarget(WanControlTarget target) =>
         TryWifiContext(target.AdapterId, out var local, out var gateway, out var index) &&
         index == target.InterfaceIndex && local.Equals(target.LocalAddress) && gateway.Equals(target.Gateway) &&
-        IsGatewayUri(target.ControlUri, gateway);
+        IsTrustedGatewayUri(target.ControlUri, target.DescriptionUri, gateway);
 
     internal static async Task<WanDiscoveryResult> DiscoverControlAsync(Guid adapterId, CancellationToken token = default)
     {
@@ -65,15 +65,17 @@ public static partial class RouterDiscovery
                 return new(null, "無法唯一確認已連線 Wi-Fi 與直接閘道；未變更路由器。");
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
-            var locations = await FindDescriptionsAsync(local, gateway, deadline.Token).ConfigureAwait(false);
-            var candidates = new HashSet<(string Service, Uri Control)>();
+            var ssdp = new SsdpEvidence();
+            var locations = await FindDescriptionsAsync(local, gateway, index, deadline.Token, ssdp).ConfigureAwait(false);
+            if (locations.Count == 0) return new(null, ssdp.ExplainNoAcceptedLocations());
+            var candidates = new Dictionary<(string Service, Uri Control), Uri>();
             var descriptions = 0; var descriptionFailures = 0; var services = 0; var serviceDescriptions = 0; var serviceFailures = 0;
             foreach (var location in locations)
             {
                 XDocument xml;
                 try
                 {
-                    xml = await ReadXmlAsync(location, local, gateway, index, deadline.Token).ConfigureAwait(false);
+                    xml = await ReadXmlAsync(location, location, local, gateway, index, deadline.Token).ConfigureAwait(false);
                     descriptions++;
                 }
                 catch (Exception e) when (e is not OperationCanceledException) { descriptionFailures++; continue; }
@@ -82,11 +84,11 @@ public static partial class RouterDiscovery
                     services++;
                     try
                     {
-                        var actions = await ReadXmlAsync(service.ScpdUri, local, gateway, index, deadline.Token).ConfigureAwait(false);
+                        var actions = await ReadXmlAsync(service.ScpdUri, location, local, gateway, index, deadline.Token).ConfigureAwait(false);
                         serviceDescriptions++;
                         var names = actions.Descendants().Where(x => x.Name.LocalName == "action")
                             .Select(x => x.Elements().FirstOrDefault(y => y.Name.LocalName == "name")?.Value.Trim()).ToHashSet(StringComparer.Ordinal);
-                        if (names.Contains("ForceTermination") && names.Contains("RequestConnection")) candidates.Add((service.ServiceType, service.ControlUri));
+                        if (names.Contains("ForceTermination") && names.Contains("RequestConnection")) candidates.TryAdd((service.ServiceType, service.ControlUri), location);
                     }
                     catch (Exception e) when (e is not OperationCanceledException) { serviceFailures++; }
                 }
@@ -95,7 +97,7 @@ public static partial class RouterDiscovery
             var reason = ExplainWanDiscovery(evidence);
             if (reason != null) return new(null, reason);
             var candidate = candidates.Single();
-            var target = new WanControlTarget(adapterId, local, gateway, index, candidate.Control, candidate.Service);
+            var target = new WanControlTarget(adapterId, local, gateway, index, candidate.Key.Control, candidate.Key.Service, candidate.Value);
             return IsCurrentTarget(target) ? new(target, "設備列有重新連線動作；管理權限需由使用者確認。") : new(null, "Wi-Fi 或直接閘道在偵測時發生變化，未變更路由器。");
         }
         catch (OperationCanceledException) { return new(null, token.IsCancellationRequested ? "設備偵測已取消；未變更路由器。" : "設備偵測逾時，無法確認路由器功能；未變更路由器。"); }
@@ -121,7 +123,7 @@ public static partial class RouterDiscovery
 
     internal static IReadOnlyList<WanServiceDescription> ParseWanServices(XDocument xml, Uri location, IPAddress gateway)
     {
-        if (!IsGatewayUri(location, gateway)) return [];
+        if (!IsGatewayLocation(location, gateway)) return [];
         var rootDevices = xml.Root?.Elements().Where(x => x.Name.LocalName == "device").ToArray() ?? [];
         if (rootDevices.Length != 1) return [];
         var deviceTypes = rootDevices[0].Elements().Where(x => x.Name.LocalName == "deviceType").Select(x => x.Value.Trim()).ToArray();
@@ -129,7 +131,7 @@ public static partial class RouterDiscovery
         var bases = xml.Root?.Elements().Where(x => x.Name.LocalName == "URLBase").Select(x => x.Value.Trim()).ToArray() ?? [];
         if (bases.Length > 1) return [];
         var baseUri = bases.Length == 0 ? location : Uri.TryCreate(bases[0], UriKind.Absolute, out var parsedBase) ? parsedBase : null;
-        if (baseUri is null || !IsGatewayUri(baseUri, gateway)) return [];
+        if (baseUri is null || !IsTrustedGatewayUri(baseUri, location, gateway)) return [];
         var result = new List<WanServiceDescription>();
         foreach (var service in rootDevices[0].Descendants().Where(x => x.Name.LocalName == "service"))
         {
@@ -140,7 +142,7 @@ public static partial class RouterDiscovery
                 !Regex.IsMatch(types[0], @"\Aurn:schemas-upnp-org:service:WAN(?:IP|PPP)Connection:[1-9][0-9]*\z", RegexOptions.CultureInvariant) ||
                 string.IsNullOrWhiteSpace(scpds[0]) || string.IsNullOrWhiteSpace(controls[0]) ||
                 !Uri.TryCreate(baseUri, scpds[0], out var scpd) || !Uri.TryCreate(baseUri, controls[0], out var control) ||
-                !IsGatewayUri(scpd, gateway) || !IsGatewayUri(control, gateway)) continue;
+                !IsTrustedGatewayUri(scpd, location, gateway) || !IsTrustedGatewayUri(control, location, gateway)) continue;
             result.Add(new(types[0], scpd, control));
         }
         return result;
