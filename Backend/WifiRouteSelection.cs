@@ -1,3 +1,5 @@
+using System.Net.NetworkInformation;
+
 namespace SuperLulala.Backend;
 
 // Only contains route metadata, never addresses or names. The candidate list is
@@ -5,7 +7,8 @@ namespace SuperLulala.Backend;
 internal sealed record WifiRouteCandidate(string Family, int Index, long Cost, bool Connected, bool Physical);
 internal enum WifiRouteSelectionKind { Selected, NoRoute, Ambiguous, Invalid }
 internal sealed record WifiRouteSelection(WifiRouteSelectionKind Kind, string Family, int Index, bool Physical);
-internal sealed record WifiRouteObservation(WifiRouteSelection Route, int[] PhysicalIndexes);
+internal sealed record WifiPhysicalAdapter(int Index, Guid Id);
+internal sealed record WifiRouteObservation(WifiRouteSelection Route, WifiPhysicalAdapter[] PhysicalAdapters);
 internal sealed record OfflineWifiCandidate(Guid Id, bool Physical, bool Wireless, bool Up, WlanAssociationState State);
 internal enum OfflineWifiSelectionKind { Selected, None, Ambiguous, Unknown }
 internal sealed record OfflineWifiSelection(OfflineWifiSelectionKind Kind, Guid Id);
@@ -20,17 +23,47 @@ internal static class WifiRouteSelector
         if (root.ValueKind != System.Text.Json.JsonValueKind.Object) throw new FormatException();
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in root.EnumerateObject())
-            if (!names.Add(property.Name) || property.Name is not ("Candidates" or "PhysicalIndexes")) throw new FormatException();
+            if (!names.Add(property.Name) || property.Name is not ("Candidates" or "PhysicalAdapters")) throw new FormatException();
         if (names.Count != 2 || !root.TryGetProperty("Candidates", out var routes) ||
-            !root.TryGetProperty("PhysicalIndexes", out var indexes) || indexes.ValueKind != System.Text.Json.JsonValueKind.Array || indexes.GetArrayLength() > 4096)
+            !root.TryGetProperty("PhysicalAdapters", out var indexes) || indexes.ValueKind != System.Text.Json.JsonValueKind.Array || indexes.GetArrayLength() > 4096)
             throw new FormatException();
-        var physical = new HashSet<int>();
+        var physical = new List<WifiPhysicalAdapter>();
+        var seenIndexes = new HashSet<int>();
+        var seenGuids = new HashSet<Guid>();
         foreach (var item in indexes.EnumerateArray())
-            if (item.ValueKind != System.Text.Json.JsonValueKind.Number || !item.TryGetInt32(out var index) || index <= 0 || !physical.Add(index)) throw new FormatException();
+        {
+            if (item.ValueKind != System.Text.Json.JsonValueKind.Object) throw new FormatException();
+            var fields = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in item.EnumerateObject())
+                if (!fields.Add(property.Name) || property.Name is not ("Index" or "Id")) throw new FormatException();
+            if (fields.Count != 2 || !item.TryGetProperty("Index", out var indexField) || !indexField.TryGetInt32(out var index) || index <= 0 ||
+                !item.TryGetProperty("Id", out var idField) || idField.ValueKind != System.Text.Json.JsonValueKind.String || !Guid.TryParse(idField.GetString(), out var id) || id == Guid.Empty ||
+                !seenIndexes.Add(index) || !seenGuids.Add(id)) throw new FormatException();
+            physical.Add(new(index, id));
+        }
         var candidates = ParseCandidates(routes);
-        if (candidates.Any(x => x.Physical != physical.Contains(x.Index))) throw new FormatException();
+        if (candidates.Any(x => x.Physical != seenIndexes.Contains(x.Index))) throw new FormatException();
         return new(Select(candidates), physical.ToArray());
     }
+
+    // Match stable identity before examining adapter-specific properties.
+    // Unrelated adapters can lack an IP family or fail state queries; those
+    // failures must not prevent identifying the target adapter.
+    internal static T? FindUniqueAdapter<T>(IEnumerable<T> adapters, Guid target, Func<T, Guid?> getId, Func<T, bool> isEligible) where T : class
+    {
+        if (target == Guid.Empty) return null;
+        var matches = adapters.Where(x => getId(x) == target).Take(2).ToArray();
+        return matches.Length == 1 && isEligible(matches[0]) ? matches[0] : null;
+    }
+
+    internal static NetworkInterface? FindRouteAdapter(IEnumerable<NetworkInterface> adapters, Guid target) =>
+        FindUniqueAdapter(adapters, target, x => Guid.TryParse(x.Id, out var id) ? id : null,
+            x => x.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 && x.OperationalStatus == OperationalStatus.Up);
+
+    internal static NetworkInterface[] FindPhysicalWifiAdapters(IEnumerable<NetworkInterface> adapters, IReadOnlySet<Guid> physicalIds) =>
+        adapters.Where(x => Guid.TryParse(x.Id, out var id) && physicalIds.Contains(id))
+            .Where(x => x.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 && x.OperationalStatus == OperationalStatus.Up)
+            .ToArray();
 
     internal static WifiRouteSelection SelectJson(string json)
     {
