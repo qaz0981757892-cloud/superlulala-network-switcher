@@ -54,15 +54,13 @@ internal static class IpConfiguration
 
     internal static void EnsureRestorable(OriginalConfigurationSnapshot snapshot)
     {
-        ArgumentNullException.ThrowIfNull(snapshot);
-        if (snapshot.Adapter.InterfaceGuid == Guid.Empty || !snapshot.Adapter.HardwareInterface || string.IsNullOrWhiteSpace(snapshot.Adapter.PnpDeviceId))
-            throw new InvalidOperationException("原始網卡身分無法確認。");
+        ValidateSnapshotIdentity(snapshot);
         if (snapshot.Routes.Any(x => x.Store == "PersistentStore" &&
             (x.Family == "IPv4" && x.DestinationPrefix != "0.0.0.0/0" || x.Family == "IPv6" && x.DestinationPrefix != "::/0")))
             throw new InvalidOperationException("原始設定含有額外的持久路由，目前無法確保完整還原。");
         if (snapshot.Routes.Any(x => x.Store == "ActiveStore" && x.Protocol.Equals("NetMgmt", StringComparison.OrdinalIgnoreCase) &&
             (x.Family == "IPv4" && x.DestinationPrefix != "0.0.0.0/0" || x.Family == "IPv6" && x.DestinationPrefix != "::/0")))
-            throw new InvalidOperationException("原始設定含有額外的手動路由，目前無法確保完整還原。");
+            throw new InvalidOperationException("原始設定含有額外路由，目前無法確保完整還原。");
         _ = Plan(snapshot);
         _ = PlanV6(snapshot);
     }
@@ -71,13 +69,34 @@ internal static class IpConfiguration
     {
         EnsureRestorable(first);
         EnsureRestorable(second);
+        ValidateSameIdentityAndDns(first, second);
+        if (Plan(first) != Plan(second) || PlanV6(first) != PlanV6(second))
+            throw new InvalidOperationException("原始設定在讀取期間發生變化，請重新偵測。");
+    }
+
+    private static void ValidateSnapshotIdentity(OriginalConfigurationSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.Adapter is null || snapshot.Adapter.InterfaceGuid == Guid.Empty || !snapshot.Adapter.HardwareInterface ||
+            string.IsNullOrWhiteSpace(snapshot.Adapter.PnpDeviceId) || snapshot.Adapter.Ipv4Index == 0 || snapshot.Adapter.Ipv6Index == 0 ||
+            snapshot.Dns is null || snapshot.Dns.AdapterId != snapshot.Adapter.InterfaceGuid || snapshot.Dns.Ipv4 is null || snapshot.Dns.Ipv6 is null ||
+            snapshot.Dns.Ipv4.Servers is null || snapshot.Dns.Ipv6.Servers is null)
+            throw new InvalidOperationException("原始網卡身分或 DNS 設定無法確認。");
+    }
+
+    // DNS may be changed independently of whether the IP configuration can be
+    // reconstructed; compare both captures without treating routes as restored.
+    internal static void ValidateSameIdentityAndDns(OriginalConfigurationSnapshot first, OriginalConfigurationSnapshot second)
+    {
+        ValidateSnapshotIdentity(first);
+        ValidateSnapshotIdentity(second);
         static bool SameDns(DnsFamily a, DnsFamily b) => a.Automatic == b.Automatic &&
             a.Servers.SequenceEqual(b.Servers, StringComparer.OrdinalIgnoreCase);
         if (first.Adapter.InterfaceGuid != second.Adapter.InterfaceGuid ||
             !string.Equals(first.Adapter.PnpDeviceId, second.Adapter.PnpDeviceId, StringComparison.OrdinalIgnoreCase) ||
-            Plan(first) != Plan(second) || PlanV6(first) != PlanV6(second) ||
-            first.Dns.AdapterId != second.Dns.AdapterId || !SameDns(first.Dns.Ipv4, second.Dns.Ipv4) || !SameDns(first.Dns.Ipv6, second.Dns.Ipv6))
-            throw new InvalidOperationException("原始設定在讀取期間發生變化，請重新偵測。");
+            first.Adapter.Ipv4Index != second.Adapter.Ipv4Index || first.Adapter.Ipv6Index != second.Adapter.Ipv6Index ||
+            !SameDns(first.Dns.Ipv4, second.Dns.Ipv4) || !SameDns(first.Dns.Ipv6, second.Dns.Ipv6))
+            throw new InvalidOperationException("原始網卡或 DNS 設定在讀取期間發生變化，請重新偵測。");
     }
 
     private static V6Plan PlanV6(OriginalConfigurationSnapshot snapshot)
@@ -120,6 +139,13 @@ internal static class IpConfiguration
     internal static void ValidateTarget(OriginalConfigurationSnapshot original)
     {
         EnsureRestorable(original);
+        ValidateAdapterIdentity(original);
+    }
+
+    // DNS-only operations still require an exact, unique physical device.
+    internal static void ValidateAdapterIdentity(OriginalConfigurationSnapshot original)
+    {
+        ValidateSnapshotIdentity(original);
         var current = ReadAdapter(original.Adapter.InterfaceGuid);
         // Wi-Fi may legitimately use randomized hardware addresses. The saved
         // interface GUID and physical PnP identity identify the target instead.
@@ -141,11 +167,14 @@ internal static class IpConfiguration
             enabled = true;
         }
         var current = OriginalConfiguration.Capture(adapterId);
+        // Other software may have added routes since the first snapshot. Do
+        // not reset IP settings if those current routes cannot be preserved.
+        EnsureRestorable(current);
         var desiredV6 = PlanV6(original);
         var currentV6 = PlanV6(current);
         if (desiredV6 != currentV6)
         {
-            RestoreV6(original.Adapter.InterfaceGuid, desiredV6, currentV6);
+            RestoreV6(original, desiredV6, currentV6);
             current = OriginalConfiguration.Capture(adapterId);
             if (PlanV6(current) != desiredV6) throw new InvalidOperationException("IPv6 寫入後讀回結果不一致，請再次執行還原。");
         }
@@ -179,7 +208,7 @@ internal static class IpConfiguration
             $ErrorActionPreference='Stop'
             [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false
             $target=[Guid]'{{id:D}}'
-            $a=@(Get-NetAdapter -IncludeHidden | Where-Object { [Guid]$_.InterfaceGuid -eq $target })
+            $a=@(Get-NetAdapter -IncludeHidden | Where-Object { $parsed=[Guid]::Empty; [Guid]::TryParse([string]$_.InterfaceGuid, [ref]$parsed) -and $parsed -eq $target })
             if ($a.Count -ne 1) { throw 'adapter identity unavailable' }
             [PSCustomObject]@{ Id="$target"; PnpId="$($a[0].PnPDeviceID)"; Index=[int]$a[0].ifIndex; Status="$($a[0].Status)"; Physical=[bool]$a[0].HardwareInterface } | ConvertTo-Json -Compress
             """;
@@ -197,8 +226,8 @@ internal static class IpConfiguration
         var script = $$"""
             $ErrorActionPreference='Stop'
             $target=[Guid]'{{id:D}}'; $pnp=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{pnp}}'))
-            $a=@(Get-NetAdapter -IncludeHidden | Where-Object { [Guid]$_.InterfaceGuid -eq $target -and $_.PnPDeviceID -eq $pnp })
-            if ($a.Count -ne 1 -or -not $a[0].HardwareInterface -or "$($a[0].Status)" -ne 'Disabled') { throw 'adapter identity unavailable' }
+            $a=@(Get-NetAdapter -IncludeHidden | Where-Object { $parsed=[Guid]::Empty; [Guid]::TryParse([string]$_.InterfaceGuid, [ref]$parsed) -and $parsed -eq $target })
+            if ($a.Count -ne 1 -or $a[0].PnPDeviceID -ne $pnp -or -not $a[0].HardwareInterface -or "$($a[0].Status)" -ne 'Disabled') { throw 'adapter identity unavailable' }
             $a[0] | Enable-NetAdapter -Confirm:$false -ErrorAction Stop
             """;
         _ = RunPowerShell(script);
@@ -220,17 +249,19 @@ internal static class IpConfiguration
         return stdout.Result.Trim();
     }
 
-    private static void RestoreV6(Guid id, V6Plan desired, V6Plan current)
+    private static void RestoreV6(OriginalConfigurationSnapshot original, V6Plan desired, V6Plan current)
     {
+        var id = original.Adapter.InterfaceGuid;
         var nic = NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(x => Guid.TryParse(x.Id, out var g) && g == id && x.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
             ?? throw new InvalidOperationException("找不到原始 Wi-Fi 網卡，未修改 IPv6 設定。");
         var index = nic.GetIPProperties().GetIPv6Properties()?.Index ?? throw new InvalidOperationException("無法確認原始網卡的 IPv6 索引。");
-        var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { Guid = id.ToString("D"), Index = index, Desired = desired, Current = current })));
+        var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { Guid = id.ToString("D"), Pnp = original.Adapter.PnpDeviceId, Index = index, Desired = desired, Current = current })));
         var script = $$"""
             $ErrorActionPreference='Stop'
             $d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{payload}}')) | ConvertFrom-Json
-            $a=@(Get-NetAdapter -IncludeHidden | Where-Object { [Guid]$_.InterfaceGuid -eq [Guid]$d.Guid })
-            if ($a.Count -ne 1 -or $a[0].ifIndex -ne $d.Index) { throw 'adapter changed' }
+            $target=[Guid]$d.Guid
+            $a=@(Get-NetAdapter -IncludeHidden | Where-Object { $parsed=[Guid]::Empty; [Guid]::TryParse([string]$_.InterfaceGuid, [ref]$parsed) -and $parsed -eq $target })
+            if ($a.Count -ne 1 -or -not $a[0].HardwareInterface -or $a[0].PnPDeviceID -ne $d.Pnp -or $a[0].ifIndex -ne $d.Index) { throw 'adapter changed' }
             $ix=[uint32]$d.Index
             if ($d.Current.Gateway -and ($d.Current.Gateway -ne $d.Desired.Gateway -or $d.Current.Metric -ne $d.Desired.Metric)) {
                 Remove-NetRoute -InterfaceIndex $ix -AddressFamily IPv6 -DestinationPrefix '::/0' -NextHop $d.Current.Gateway -Protocol NetMgmt -Confirm:$false -ErrorAction Stop

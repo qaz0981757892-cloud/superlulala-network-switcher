@@ -38,6 +38,7 @@ public sealed class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
         var title = new Label { Text = "超級嚕啦啦換網路版", Font = new Font(Font.FontFamily, 16, FontStyle.Bold), AutoSize = true, Anchor = AnchorStyles.Left };
         layout.Controls.Add(title, 0, 0);
         settingsButton.Dock = DockStyle.Fill; settingsButton.Margin = new Padding(2); settingsButton.AccessibleName = "設定";
@@ -48,6 +49,10 @@ public sealed class MainForm : Form
         AddWide(layout, ipButton, 4); AddWide(layout, dnsButton, 5); AddWide(layout, restoreButton, 6); AddWide(layout, updateButton, 7);
         safety.Text = "支援離線還原：檢查中"; safety.Font = new Font(Font.FontFamily, 9); safety.Dock = DockStyle.Fill; safety.TextAlign = ContentAlignment.MiddleLeft;
         layout.Controls.Add(safety, 0, 8); layout.SetColumnSpan(safety, 2);
+        var assemblyVersion = typeof(MainForm).Assembly.GetName().Version;
+        var versionText = assemblyVersion is null ? "版本：未知" : "v" + assemblyVersion.ToString(assemblyVersion.Build >= 0 ? 3 : 2);
+        var version = new Label { Text = versionText, Font = new Font(Font.FontFamily, 8), ForeColor = Color.DimGray, Dock = DockStyle.Fill, TextAlign = ContentAlignment.BottomRight, AutoEllipsis = true, AccessibleName = "目前版本 " + versionText };
+        layout.Controls.Add(version, 0, 9); layout.SetColumnSpan(version, 2);
         Controls.Add(layout);
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; MessageBox.Show(this, "操作仍在進行，請稍候再關閉。", "請稍候", MessageBoxButtons.OK, MessageBoxIcon.Information); } };
         Shown += async (_, _) => await StartupAsync();

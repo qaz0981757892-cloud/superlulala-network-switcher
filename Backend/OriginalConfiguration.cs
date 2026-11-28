@@ -64,7 +64,7 @@ internal static class OriginalConfiguration
             $target = [Guid]'{{id}}'
             $v4 = [uint32]{{i4}}
             $v6 = [uint32]{{i6}}
-            $found = @(Get-NetAdapter -IncludeHidden | Where-Object { [Guid]$_.InterfaceGuid -eq $target })
+            $found = @(Get-NetAdapter -IncludeHidden | Where-Object { $parsed=[Guid]::Empty; [Guid]::TryParse([string]$_.InterfaceGuid, [ref]$parsed) -and $parsed -eq $target })
             if ($found.Count -ne 1 -or -not $found[0].HardwareInterface) { throw 'adapter identity unavailable' }
             $a = $found[0]
             $interfaces = @(); $addresses = @(); $routes = @()
