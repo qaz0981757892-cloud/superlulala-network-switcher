@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="restricted-worker/**/*.cs" />
+    <Compile Include="../UI/Diagnostics.cs" Link="Diagnostics.cs" />
+    <Compile Include="../Backend/ConnectivityProbe.cs" Link="ConnectivityProbe.cs" />
+    <Compile Include="../Backend/WlanAssociation.cs" Link="WlanAssociation.cs" />
+  </ItemGroup>
+</Project>
