@@ -11,6 +11,8 @@ internal sealed record WanControlTarget(Guid AdapterId, IPAddress LocalAddress, 
     int InterfaceIndex, Uri ControlUri, string ServiceType);
 internal sealed record WanDiscoveryResult(WanControlTarget? Target, string Explanation);
 internal sealed record WanServiceDescription(string ServiceType, Uri ScpdUri, Uri ControlUri);
+internal sealed record WanDiscoveryEvidence(int Locations, int Descriptions, int DescriptionFailures,
+    int Services, int ServiceDescriptions, int ServiceFailures, int Candidates);
 
 public static partial class RouterDiscovery
 {
@@ -56,7 +58,7 @@ public static partial class RouterDiscovery
 
     internal static async Task<WanDiscoveryResult> DiscoverControlAsync(Guid adapterId, CancellationToken token = default)
     {
-        var notFound = new WanDiscoveryResult(null, "無法確認直接閘道提供可用的 UPnP WAN 重新連線服務；未變更路由器。");
+        const string failed = "無法完成路由器設備偵測；未變更路由器。";
         try
         {
             if (!TryWifiContext(adapterId, out var local, out var gateway, out var index))
@@ -65,27 +67,56 @@ public static partial class RouterDiscovery
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
             var locations = await FindDescriptionsAsync(local, gateway, deadline.Token).ConfigureAwait(false);
             var candidates = new HashSet<(string Service, Uri Control)>();
+            var descriptions = 0; var descriptionFailures = 0; var services = 0; var serviceDescriptions = 0; var serviceFailures = 0;
             foreach (var location in locations)
             {
+                XDocument xml;
                 try
                 {
-                    var xml = await ReadXmlAsync(location, local, gateway, index, deadline.Token).ConfigureAwait(false);
-                    foreach (var service in ParseWanServices(xml, location, gateway))
+                    xml = await ReadXmlAsync(location, local, gateway, index, deadline.Token).ConfigureAwait(false);
+                    descriptions++;
+                }
+                catch (Exception e) when (e is not OperationCanceledException) { descriptionFailures++; continue; }
+                foreach (var service in ParseWanServices(xml, location, gateway))
+                {
+                    services++;
+                    try
                     {
                         var actions = await ReadXmlAsync(service.ScpdUri, local, gateway, index, deadline.Token).ConfigureAwait(false);
+                        serviceDescriptions++;
                         var names = actions.Descendants().Where(x => x.Name.LocalName == "action")
                             .Select(x => x.Elements().FirstOrDefault(y => y.Name.LocalName == "name")?.Value.Trim()).ToHashSet(StringComparer.Ordinal);
                         if (names.Contains("ForceTermination") && names.Contains("RequestConnection")) candidates.Add((service.ServiceType, service.ControlUri));
                     }
+                    catch (Exception e) when (e is not OperationCanceledException) { serviceFailures++; }
                 }
-                catch (Exception e) when (e is not OperationCanceledException) { }
             }
-            if (candidates.Count != 1) return notFound;
+            var evidence = new WanDiscoveryEvidence(locations.Count, descriptions, descriptionFailures, services, serviceDescriptions, serviceFailures, candidates.Count);
+            var reason = ExplainWanDiscovery(evidence);
+            if (reason != null) return new(null, reason);
             var candidate = candidates.Single();
             var target = new WanControlTarget(adapterId, local, gateway, index, candidate.Control, candidate.Service);
-            return IsCurrentTarget(target) ? new(target, "設備列有重新連線動作；管理權限需由使用者確認。") : notFound;
+            return IsCurrentTarget(target) ? new(target, "設備列有重新連線動作；管理權限需由使用者確認。") : new(null, "Wi-Fi 或直接閘道在偵測時發生變化，未變更路由器。");
         }
-        catch (Exception) { return notFound; }
+        catch (OperationCanceledException) { return new(null, token.IsCancellationRequested ? "設備偵測已取消；未變更路由器。" : "設備偵測逾時，無法確認路由器功能；未變更路由器。"); }
+        catch (Exception) { return new(null, failed); }
+    }
+
+    // Null means that exactly one candidate was completely inspected. A failed
+    // description may conceal another WAN service, so it cannot be ignored when
+    // deciding whether the candidate is unique.
+    internal static string? ExplainWanDiscovery(WanDiscoveryEvidence e)
+    {
+        const string unchanged = "未變更路由器。";
+        if (e.Locations == 0) return "未取得符合直接閘道限制的 UPnP 回應，無法判定設備是否支援。" + unchanged;
+        if (e.Descriptions == 0) return "已收到閘道回應，但無法讀取或解析設備描述。" + unchanged;
+        if (e.Candidates > 1) return "設備列出多個具有重新連線動作的 WAN 服務，無法安全確認目前使用的服務。" + unchanged;
+        if (e.DescriptionFailures > 0 || e.ServiceFailures > 0)
+            return "部分設備或 WAN 服務描述無法讀取，無法確認唯一可用的重新連線方式。" + unchanged;
+        if (e.Services == 0) return "已讀取設備描述，但無法確認 WAN 連線服務或控制網址。" + unchanged;
+        if (e.ServiceDescriptions == 0) return "已找到 WAN 服務，但無法讀取其服務描述。" + unchanged;
+        if (e.Candidates == 0) return "設備的 WAN 服務描述未同時列出必要的終止與重新連線動作，無法安全執行。" + unchanged;
+        return e.Candidates == 1 ? null : "無法確認唯一的 WAN 管理服務。" + unchanged;
     }
 
     internal static IReadOnlyList<WanServiceDescription> ParseWanServices(XDocument xml, Uri location, IPAddress gateway)

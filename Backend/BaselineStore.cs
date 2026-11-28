@@ -7,7 +7,7 @@ namespace SuperLulala.Backend;
 
 // The first successfully recorded configuration is never overwritten.
 internal sealed record BaselineEnvelope(int SchemaVersion, string Purpose,
-    DateTimeOffset SavedAt, OriginalConfigurationSnapshot Snapshot);
+    DateTimeOffset SavedAt, OriginalConfigurationSnapshot Snapshot, bool? IpRestoreVerified = null);
 
 internal sealed class BaselineStore
 {
@@ -40,9 +40,10 @@ internal sealed class BaselineStore
     internal static BaselineStore CreateForTesting(string root) => new(root, true);
 #endif
 
-    internal void SaveFirst(OriginalConfigurationSnapshot snapshot)
+    internal void SaveFirst(OriginalConfigurationSnapshot snapshot, bool ipRestoreVerified)
     {
         ValidateSnapshot(snapshot);
+        if (ipRestoreVerified) IpConfiguration.EnsureRestorable(snapshot);
         EnsureRoot();
         var destination = Path.Combine(root, Name);
         var tmp = Path.Combine(root, "." + Guid.NewGuid().ToString("N") + ".tmp");
@@ -52,7 +53,7 @@ internal sealed class BaselineStore
             using (var file = new FileInfo(tmp).Create(FileMode.CreateNew,
                 FileSystemRights.Write, FileShare.None, 4096, FileOptions.WriteThrough, security))
             {
-                JsonSerializer.Serialize(file, new BaselineEnvelope(1, Purpose, DateTimeOffset.UtcNow, snapshot), Json);
+                JsonSerializer.Serialize(file, new BaselineEnvelope(2, Purpose, DateTimeOffset.UtcNow, snapshot, ipRestoreVerified), Json);
                 file.Flush(true);
                 if (file.Length > MaxBytes) throw new InvalidOperationException("原始設定超過大小上限。");
             }
@@ -73,12 +74,23 @@ internal sealed class BaselineStore
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             4096, FileOptions.SequentialScan);
         if (file.Length <= 0 || file.Length > MaxBytes) throw new InvalidOperationException("原始設定大小不正確。");
+        return Parse(file);
+    }
+
+    internal static BaselineEnvelope Parse(Stream file)
+    {
         var envelope = JsonSerializer.Deserialize<BaselineEnvelope>(file, Json)
             ?? throw new InvalidOperationException("無法讀取原始設定。");
-        if (envelope.SchemaVersion != 1 || envelope.Purpose != Purpose || envelope.SavedAt == default)
+        if (envelope.Purpose != Purpose || envelope.SavedAt == default ||
+            (envelope.SchemaVersion == 1 && envelope.IpRestoreVerified is not null) ||
+            (envelope.SchemaVersion == 2 && envelope.IpRestoreVerified is null) ||
+            envelope.SchemaVersion is not (1 or 2))
             throw new InvalidOperationException("原始設定格式不受支援。");
         ValidateSnapshot(envelope.Snapshot);
-        return envelope;
+        // Version 1 saved any snapshot that passed EnsureRestorable only after
+        // comparing both captures. A DNS-only v1 snapshot could also exist,
+        // but it still fails EnsureRestorable at the point of IP use.
+        return envelope.SchemaVersion == 1 ? envelope with { IpRestoreVerified = true } : envelope;
     }
 
     private static void ValidateSnapshot(OriginalConfigurationSnapshot? s)

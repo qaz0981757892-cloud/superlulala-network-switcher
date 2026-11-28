@@ -136,24 +136,39 @@ public sealed class NetworkSafetyService : IUiBackend
         catch (Exception error) { throw new BaselineStageException(Explain(error, safeFallback)); }
     }
 
-    private OriginalConfigurationSnapshot ReadBaseline()
+    private BaselineEnvelope ReadBaseline()
     {
-        var saved = BaselineStep(() => baseline.Load().Snapshot,
+        var saved = BaselineStep(() => baseline.Load(),
             "無法讀取或驗證已保存的原始設定，未變更網路。");
         return saved;
     }
 
-    internal static bool CanRestoreIp(OriginalConfigurationSnapshot saved, out string reason)
+    internal static bool CanRestoreIp(BaselineEnvelope saved, out string reason)
     {
-        try { IpConfiguration.EnsureRestorable(saved); reason = ""; return true; }
+        try { IpConfiguration.EnsureRestorable(saved.Snapshot); }
         catch (Exception error)
         {
             reason = Explain(error, "原始 IP 設定無法確認可完整還原。");
             return false;
         }
+        if (saved.IpRestoreVerified != true)
+        {
+            reason = "首次保存時未能確認 IP 設定一致且可完整還原。";
+            return false;
+        }
+        reason = "";
+        return true;
     }
 
-    private OriginalConfigurationSnapshot EnsureBaseline(NetworkInterface wifi)
+    internal static bool VerifyCapturesForIp(OriginalConfigurationSnapshot first, OriginalConfigurationSnapshot second)
+    {
+        // A mismatch of identity or DNS must prevent *any* baseline creation.
+        IpConfiguration.ValidateSameIdentityAndDns(first, second);
+        try { IpConfiguration.ValidateSameSettings(first, second); return true; }
+        catch (Exception) { return false; }
+    }
+
+    private BaselineEnvelope EnsureBaseline(NetworkInterface wifi)
     {
         var id = Guid.Parse(wifi.Id);
         if (!baseline.Exists())
@@ -164,22 +179,17 @@ public sealed class NetworkSafetyService : IUiBackend
                 "讀取目前網路設定失敗，無法保存原始設定；未變更網路。");
             var second = BaselineStep(() => OriginalConfiguration.Capture(id),
                 "再次讀取目前網路設定失敗，無法確認原始設定；未變更網路。");
-            BaselineStep(() => { IpConfiguration.ValidateSameIdentityAndDns(first, second); return true; },
+            var verifiedIp = BaselineStep(() => VerifyCapturesForIp(first, second),
                 "無法確認原始網卡身分或 DNS 設定一致，未變更網路。");
-            // Full IP restoration is permitted only when both snapshots satisfy
-            // all existing IP checks and agree. DNS-only baselines never enable it.
-            if (CanRestoreIp(first, out _))
-                BaselineStep(() => { IpConfiguration.ValidateSameSettings(first, second); return true; },
-                    "無法確認原始網路設定可安全還原，未變更網路。");
             BaselineStep(() =>
             {
-                try { baseline.SaveFirst(first); }
+                try { baseline.SaveFirst(first, verifiedIp); }
                 catch (IOException) when (baseline.Exists()) { }
                 return true;
             }, "無法保存原始設定，請檢查本機儲存空間及權限；未變更網路。");
         }
         var saved = ReadBaseline();
-        if (saved.Adapter.InterfaceGuid != id) throw new InvalidOperationException("目前 Wi-Fi 並非首次記錄的網卡，未變更設定。");
+        if (saved.Snapshot.Adapter.InterfaceGuid != id) throw new InvalidOperationException("目前 Wi-Fi 並非首次記錄的網卡，未變更設定。");
         return saved;
     }
 
@@ -214,11 +224,11 @@ public sealed class NetworkSafetyService : IUiBackend
             if (baseline.Exists())
             {
                 var saved = await Task.Run(ReadBaseline);
-                restoreState = wifi != null && Guid.Parse(wifi.Id) != saved.Adapter.InterfaceGuid
+                restoreState = wifi != null && Guid.Parse(wifi.Id) != saved.Snapshot.Adapter.InterfaceGuid
                     ? "已保存，屬於另一張 Wi-Fi 網卡" : "原始設定已保存";
                 if (!CanRestoreIp(saved, out var ipReason))
                 {
-                    if (wifi == null || Guid.Parse(wifi.Id) == saved.Adapter.InterfaceGuid)
+                    if (wifi == null || Guid.Parse(wifi.Id) == saved.Snapshot.Adapter.InterfaceGuid)
                         restoreState = "原始 DNS 已保存；IP 還原受限制";
                     baselineDetail = ipReason + " DNS 可在安全檢查通過後單獨還原；IP 設定不會因此變更。";
                 }
@@ -328,10 +338,10 @@ public sealed class NetworkSafetyService : IUiBackend
             var id = Guid.Parse(wifi.Id);
             if (!DnsPolicyGuard.CanSafelyChange(id, out var dnsReason)) return new(false, dnsReason);
             var saved = await Task.Run(() => EnsureBaseline(wifi));
-            await Task.Run(() => IpConfiguration.ValidateAdapterIdentity(saved));
+            await Task.Run(() => IpConfiguration.ValidateAdapterIdentity(saved.Snapshot));
             var before = await Task.Run(() => DnsNative.Read(id));
             began = true;
-            var result = await DnsOperations.ApplyAsync(id, mode, primary, secondary, saved.Dns);
+            var result = await DnsOperations.ApplyAsync(id, mode, primary, secondary, saved.Snapshot.Dns);
             string after;
             try { after = DescribeDns(await Task.Run(() => DnsNative.Read(id))); } catch { after = "未知"; }
             ActivityLog.Write($"DNS 變更：前 {DescribeDns(before)}；後 {after}；{result.Message}");
@@ -353,12 +363,13 @@ public sealed class NetworkSafetyService : IUiBackend
         {
             // No Internet, DNS lookup, default route or live WLAN association is required.
             if (!baseline.Exists()) return new(false, "尚未記錄原始設定，無法還原。請先在 Wi-Fi 正常連線時啟動並重新偵測。");
-            var saved = await Task.Run(ReadBaseline);
+            var envelope = await Task.Run(ReadBaseline);
+            var saved = envelope.Snapshot;
             await Task.Run(() => IpConfiguration.ValidateAdapterIdentity(saved));
             var id = saved.Adapter.InterfaceGuid;
             string before;
             try { before = DescribeDns(await Task.Run(() => DnsNative.Read(id))); } catch { before = "未知"; }
-            var ipAllowed = CanRestoreIp(saved, out var ipReason);
+            var ipAllowed = CanRestoreIp(envelope, out var ipReason);
             var dnsReason = "";
             var (ipOk, dnsOk, adapterEnabled) = await RestoreSelectedAsync(ipAllowed,
                 () => Task.Run(() => IpConfiguration.Restore(saved)),
@@ -414,8 +425,15 @@ public sealed class NetworkSafetyService : IUiBackend
             }
             if (operationName != "public-ip")
             {
-                var original = await Task.Run(() => EnsureBaseline(wifi));
-                await Task.Run(() => IpConfiguration.ValidateTarget(original));
+                var envelope = await Task.Run(() => EnsureBaseline(wifi));
+                var original = envelope.Snapshot;
+                if (operationName == "dhcp-renew")
+                    await Task.Run(() => IpConfiguration.ValidateAdapterIdentity(original));
+                else
+                {
+                    if (!CanRestoreIp(envelope, out var reason)) return new(false, reason + " 未變更 IP 設定。");
+                    await Task.Run(() => IpConfiguration.ValidateTarget(original));
+                }
                 static string LocalV4(NetworkInterface adapter) => string.Join("、", adapter.GetIPProperties().UnicastAddresses
                     .Where(x => x.Address.AddressFamily == AddressFamily.InterNetwork).Select(x => x.Address.ToString()));
                 var before = LocalV4(wifi);

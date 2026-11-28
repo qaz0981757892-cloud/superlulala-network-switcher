@@ -90,16 +90,23 @@ public static partial class RouterDiscovery
         udp.Client.Bind(new IPEndPoint(local, 0));
         udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 1);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(3));
-        foreach (var version in new[] { 1, 2 })
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        // SSDP uses UDP, so repeat a small fixed set of searches. A root-device
+        // reply is only a discovery hint; control discovery still validates the
+        // responding gateway, LOCATION, IGD device type, and control URL.
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            var request = Encoding.ASCII.GetBytes($"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:{version}\r\n\r\n");
-            await udp.SendAsync(request, MulticastEndpoint, deadline.Token).ConfigureAwait(false);
+            foreach (var request in SearchRequests())
+                await udp.SendAsync(request, MulticastEndpoint, deadline.Token).ConfigureAwait(false);
+            if (attempt == 0) await Task.Delay(250, deadline.Token).ConfigureAwait(false);
         }
         var found = new HashSet<Uri>();
         try
         {
-            for (var n = 0; n < 32; n++)
+            // rootdevice searches may elicit responses from many unrelated
+            // devices. Keep a bounded total without letting the first few
+            // unrelated responses exhaust the gateway's discovery window.
+            for (var n = 0; n < 256 && found.Count < 8; n++)
             {
                 var packet = await udp.ReceiveAsync(deadline.Token).ConfigureAwait(false);
                 if (!packet.RemoteEndPoint.Address.Equals(gateway) || packet.Buffer.Length > 8192) continue;
@@ -108,8 +115,15 @@ public static partial class RouterDiscovery
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
-        return found.Take(4).ToList();
+        return found.Take(8).ToList();
     }
+
+    internal static byte[][] SearchRequests() => new[]
+    {
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+        "upnp:rootdevice"
+    }.Select(target => Encoding.ASCII.GetBytes($"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n")).ToArray();
 
     internal static Uri? ParseLocation(byte[] packet, IPAddress gateway)
     {

@@ -30,14 +30,16 @@ internal static class AdvancedIpOperations
         OriginalConfigurationSnapshot before;
         try
         {
-            IpConfiguration.ValidateTarget(original);
+            if (operation == "dhcp-renew") IpConfiguration.ValidateAdapterIdentity(original);
+            else IpConfiguration.ValidateTarget(original);
             var id = original.Adapter.InterfaceGuid;
             var nic = Wifi(id);
             if (WlanAssociation.GetState(id) != WlanAssociationState.Connected || nic.OperationalStatus != OperationalStatus.Up)
                 return new(false, "無法確認原始 Wi-Fi 目前已連線；未變更網路設定。");
-            if (!DnsPolicyGuard.CanSafelyChange(id, out var reason)) return new(false, reason);
+            if (operation != "dhcp-renew" && !DnsPolicyGuard.CanSafelyChange(id, out var reason)) return new(false, reason);
             before = OriginalConfiguration.Capture(id);
-            IpConfiguration.EnsureRestorable(before);
+            if (operation == "dhcp-renew") IpConfiguration.ValidateAdapterIdentity(before);
+            else IpConfiguration.EnsureRestorable(before);
             if (operation == "dhcp-renew" && !IsDhcp(before))
                 return new(false, "目前 IPv4 並非自動取得，無法更新 DHCP 租約；未變更網路設定。");
         }
@@ -50,6 +52,8 @@ internal static class AdvancedIpOperations
         }
         catch (Exception)
         {
+            if (operation == "dhcp-renew")
+                return new(false, "DHCP 租約更新未完成，或更新後設定及額外路由無法完整確認；Windows 可能已變更區域網路設定，請檢查網路狀態。此操作未自動還原。");
             // No periodic monitoring is performed. Rollback here is only an
             // immediate attempt after a reported write/readback failure.
             var ipRestored = false; var dnsRestored = false;
@@ -68,11 +72,14 @@ internal static class AdvancedIpOperations
         var index = nic.GetIPProperties().GetIPv4Properties()?.Index ?? throw new InvalidOperationException();
         if (operation == "dhcp-renew")
         {
+            IpConfiguration.ValidateAdapterIdentity(before);
+            if (!IsDhcp(before) || index != before.Adapter.Ipv4Index) throw new InvalidOperationException();
             var previous = V4Addresses(nic);
             var map = FindInterfaceMap(id, index);
             if (IpRenewAddress(ref map) != 0) throw new InvalidOperationException();
             var refreshed = OriginalConfiguration.Capture(id);
-            if (!IsDhcp(refreshed) || !SameDns(before.Dns, refreshed.Dns)) throw new InvalidOperationException();
+            IpConfiguration.ValidateAdapterIdentity(refreshed);
+            ValidateRenewalResult(before, refreshed);
             var next = V4Addresses(Wifi(id));
             return new(true, previous == next ? "已要求 Windows 更新 DHCP 租約；區域網路 IP 未變更。公網 IP 未受此操作驗證。" : "已更新 DHCP 租約並讀回區域網路 IP。此操作不代表公網 IP 已變更。");
         }
@@ -142,6 +149,29 @@ internal static class AdvancedIpOperations
 
     private static uint ToUInt(byte[] bytes) => ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
     private static bool IsDhcp(OriginalConfigurationSnapshot s) => s.Interfaces.Single(x => x.Store == "ActiveStore" && x.Family == "IPv4").Dhcp.Equals("Enabled", StringComparison.OrdinalIgnoreCase);
+
+    // DHCP can legitimately update automatically assigned DNS and dynamic routes.
+    // Manual and persistent non-default routes must remain present and unchanged.
+    internal static void ValidateRenewalResult(OriginalConfigurationSnapshot before, OriginalConfigurationSnapshot after)
+    {
+        static bool SameFamilyAfterRenewal(DnsFamily x, DnsFamily y) => x.Automatic == y.Automatic &&
+            (x.Automatic || x.Servers.SequenceEqual(y.Servers, StringComparer.OrdinalIgnoreCase));
+        static string[] ManualRoutes(OriginalConfigurationSnapshot s) => s.Routes
+            .Where(r => (r.Family == "IPv4" && r.DestinationPrefix != "0.0.0.0/0" || r.Family == "IPv6" && r.DestinationPrefix != "::/0") &&
+                (r.Store == "PersistentStore" || r.Store == "ActiveStore" && r.Protocol.Equals("NetMgmt", StringComparison.OrdinalIgnoreCase)))
+            .Select(r => string.Join("|", r.Store, r.Family, r.Index, r.DestinationPrefix, r.NextHop, r.RouteMetric, r.Protocol, r.Publish).ToUpperInvariant())
+            .OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        if (before.Adapter.InterfaceGuid == Guid.Empty || before.Adapter.InterfaceGuid != after.Adapter.InterfaceGuid ||
+            before.Dns.AdapterId != before.Adapter.InterfaceGuid || after.Dns.AdapterId != after.Adapter.InterfaceGuid ||
+            !before.Adapter.HardwareInterface || !after.Adapter.HardwareInterface ||
+            string.IsNullOrWhiteSpace(before.Adapter.PnpDeviceId) ||
+            !string.Equals(before.Adapter.PnpDeviceId, after.Adapter.PnpDeviceId, StringComparison.OrdinalIgnoreCase) ||
+            before.Adapter.Ipv4Index == 0 || before.Adapter.Ipv6Index == 0 ||
+            before.Adapter.Ipv4Index != after.Adapter.Ipv4Index || before.Adapter.Ipv6Index != after.Adapter.Ipv6Index ||
+            !IsDhcp(before) || !IsDhcp(after) || !SameFamilyAfterRenewal(before.Dns.Ipv4, after.Dns.Ipv4) ||
+            !SameFamilyAfterRenewal(before.Dns.Ipv6, after.Dns.Ipv6) || !ManualRoutes(before).SequenceEqual(ManualRoutes(after), StringComparer.Ordinal))
+            throw new InvalidOperationException("DHCP 更新後的網卡、DNS 或路由無法確認。");
+    }
     private static bool MatchesStatic(OriginalConfigurationSnapshot s, StaticPlan plan)
     {
         var ips = s.Addresses.Where(x => x.Store == "PersistentStore" && x.Family == "IPv4" && x.PrefixOrigin.Equals("Manual", StringComparison.OrdinalIgnoreCase)).ToArray();
