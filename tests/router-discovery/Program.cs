@@ -1,0 +1,15 @@
+using System.Net;
+using System.Text;
+using SuperLulala.Backend;
+var gateway = IPAddress.Parse("192.0.2.1");
+byte[] Packet(string headers) => Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n" + headers + "\r\n\r\n");
+if (RouterDiscovery.ParseLocation(Packet("LOCATION: http://192.0.2.1:8080/device.xml"), gateway) is null) throw new Exception("閘道位置解析失敗");
+if (RouterDiscovery.ParseLocation(Packet("LOCATION: http://192.0.2.2/device.xml"), gateway) is not null) throw new Exception("不應接受其他設備");
+if (RouterDiscovery.ParseLocation(Packet("LOCATION: http://192.0.2.1/device.xml\r\nLOCATION: http://192.0.2.1/other"), gateway) is not null) throw new Exception("不應接受重複位置");
+if (RouterDiscovery.ParseLocation(Packet("LOCATION: http://user@192.0.2.1/device.xml"), gateway) is not null) throw new Exception("不應接受內嵌使用者名稱");
+if (RouterDiscovery.ParseLocation(Packet("LOCATION: http://example.invalid/device.xml"), gateway) is not null) throw new Exception("不應接受網域名稱");
+if (RouterDiscovery.ParseLocation(Packet("LOCATION: file:///192.0.2.1/device.xml"), gateway) is not null) throw new Exception("不應接受非 HTTP 網址");
+if (RouterDiscovery.ParseLocation(Encoding.ASCII.GetBytes("HTTP/1.1 2000 INVALID\r\nLOCATION: http://192.0.2.1/device.xml\r\n\r\n"), gateway) is not null) throw new Exception("不應接受無效的狀態碼");
+var result = await RouterDiscovery.DiscoverAsync(Guid.NewGuid());
+if (result.Manufacturer != "未知" || result.Authority != "未知") throw new Exception("未知網卡不應判為已授權");
+Console.WriteLine("通過：未知網卡、直接閘道限制、位置解析與重複標頭檢查。");

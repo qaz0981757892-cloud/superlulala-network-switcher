@@ -4,9 +4,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="restricted-worker/**/*.cs" />
+    <Compile Include="Program.cs" />
     <Compile Include="../UI/Diagnostics.cs" Link="Diagnostics.cs" />
     <Compile Include="../Backend/ConnectivityProbe.cs" Link="ConnectivityProbe.cs" />
     <Compile Include="../Backend/WlanAssociation.cs" Link="WlanAssociation.cs" />

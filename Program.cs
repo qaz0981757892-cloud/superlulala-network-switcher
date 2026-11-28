@@ -15,6 +15,12 @@ internal static class Program
                 return NetworkSafetyService.RunGuard(transactionId.ToString("N"));
             return 1;
         }
+        using var instance = new Mutex(true, @"Local\SuperLulalaNetworkSwitcher", out var firstInstance);
+        if (!firstInstance)
+        {
+            MessageBox.Show("程式已開啟，請使用原本的視窗操作。", "超級嚕啦啦換網路版", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return 0;
+        }
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm(new NetworkSafetyService()));
         return 0;

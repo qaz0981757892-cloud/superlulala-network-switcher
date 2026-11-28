@@ -23,8 +23,12 @@ internal static class DnsNative
         var text = raw switch { null => "", string s => s, string[] a => string.Join(',', a), _ => throw new InvalidOperationException("DNS 設定來源格式不受支援。") };
         var servers = text.Split([',', ';', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         foreach (var s in servers)
+        {
             if (!IPAddress.TryParse(s, out var ip) || ip.AddressFamily != (ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork))
                 throw new InvalidOperationException("無法安全辨識 DNS 伺服器設定。");
+            if (ipv6 && (ip.IsIPv6LinkLocal || ip.ScopeId != 0))
+                throw new InvalidOperationException("手動 IPv6 DNS 含鏈路本機位址或範圍識別碼，無法安全還原。");
+        }
         return new DnsFamily(servers.Length == 0, servers);
     }
 
@@ -73,12 +77,30 @@ internal static class DnsNative
 
     internal static void Write(DnsSnapshot snapshot)
     {
+        if (snapshot.AdapterId == Guid.Empty) throw new InvalidOperationException("無法確認 DNS 目標網卡。");
+        ValidateFamily(snapshot.Ipv4, false);
+        ValidateFamily(snapshot.Ipv6, true);
         var before = Read(snapshot.AdapterId);
         if (!Same(before.Ipv4, snapshot.Ipv4)) WriteFamily(snapshot.AdapterId, false, snapshot.Ipv4);
         if (!Same(before.Ipv6, snapshot.Ipv6)) WriteFamily(snapshot.AdapterId, true, snapshot.Ipv6);
         var actual = Read(snapshot.AdapterId);
         if (!Same(actual.Ipv4, snapshot.Ipv4) || !Same(actual.Ipv6, snapshot.Ipv6))
             throw new InvalidOperationException("DNS 寫入後的讀回結果不一致。");
+    }
+
+    // Validate both families before writing either one. In particular, a
+    // rejected scoped IPv6 address must not leave the IPv4 half changed.
+    private static void ValidateFamily(DnsFamily? family, bool ipv6)
+    {
+        if (family?.Servers is null || (family.Automatic ? family.Servers.Length != 0 : family.Servers.Length == 0))
+            throw new InvalidOperationException("DNS 設定內容不完整。");
+        foreach (var text in family.Servers)
+        {
+            if (!IPAddress.TryParse(text, out var ip) || ip.AddressFamily != (ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork))
+                throw new InvalidOperationException("DNS 位址格式不正確。");
+            if (ipv6 && (ip.IsIPv6LinkLocal || ip.ScopeId != 0))
+                throw new InvalidOperationException("手動 IPv6 DNS 含鏈路本機位址或範圍識別碼，無法安全還原。");
+        }
     }
 
     private static bool Same(DnsFamily a, DnsFamily b) => a.Automatic == b.Automatic &&

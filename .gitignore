@@ -4,6 +4,9 @@ obj/
 *.user
 *.log
 *.json.local
+original-configuration*.json
+preliminary-observation*.json
+pending-*.json
 TestResults/
 snapshots/
 transactions/

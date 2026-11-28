@@ -7,7 +7,7 @@ namespace SuperLulala.UI;
 
 internal static class Diagnostics
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(8) };
 
     public static async Task<string> TestDnsAsync(string name)
     {

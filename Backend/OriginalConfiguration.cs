@@ -5,10 +5,9 @@ using System.Text.Json;
 
 namespace SuperLulala.Backend;
 
-// An observation, not a recovery transaction or a verified backup. Windows has
-// active and persistent configuration stores; dynamic addresses and routes must
-// never be replayed as static settings. Collection is not an atomic OS snapshot.
-// No method in this file changes networking or declares restoration supported.
+// Windows has active and persistent configuration stores; dynamic addresses
+// and routes must never be replayed as static settings. Collection is not an
+// atomic OS snapshot. No method in this file changes networking.
 internal sealed record OriginalAdapterIdentity(Guid InterfaceGuid, string Name,
     string Description, string PnpDeviceId, string MacAddress, bool HardwareInterface,
     uint Ipv4Index, uint Ipv6Index);
@@ -32,8 +31,6 @@ internal sealed record OriginalConfigurationSnapshot(int SchemaVersion,
     OriginalIpInterface[] Interfaces, OriginalIpAddress[] Addresses,
     OriginalRoute[] Routes, DnsSnapshot Dns, string[] UnverifiedAreas);
 
-internal sealed record OriginalRestorationAssessment(bool CanRestore, string[] Reasons);
-
 internal static class OriginalConfiguration
 {
     private sealed record Collected(OriginalAdapterIdentity Adapter,
@@ -48,8 +45,7 @@ internal static class OriginalConfiguration
 
     // Only captures one explicitly identified physical Wi-Fi card. Returned data
     // contains sensitive local addresses/identifiers: keep it out of logs, Git,
-    // releases and telemetry. Persistent storage and tamper resistance are not
-    // implemented here, so callers must not call this a first-run backup.
+    // releases and telemetry. BaselineStore handles separate persistent storage.
     internal static OriginalConfigurationSnapshot Capture(Guid adapterId)
     {
         if (!OperatingSystem.IsWindows() || adapterId == Guid.Empty)
@@ -125,17 +121,7 @@ internal static class OriginalConfiguration
             collected.Interfaces, collected.Addresses, collected.Routes, dnsBefore,
             ["IP／路由與 DNS 非原子讀取，尚未證明可完整重建。",
              "DNS 原則、介面加密 DNS、介面額外 DNS 參數尚未完整保存。",
-             "尚未實作安全持久保存、離線完整還原與保護程序整合。"]);
-    }
-
-    // The project currently lacks a verified full IP/DNS restoration engine,
-    // so even a successfully collected observation cannot authorize a change.
-    internal static OriginalRestorationAssessment AssessRestorability(OriginalConfigurationSnapshot? snapshot)
-    {
-        if (snapshot is null) return new(false, ["沒有完整、可驗證的原始設定。"]);
-        if (snapshot.SchemaVersion != 1 || snapshot.Adapter is null || snapshot.Adapter.InterfaceGuid == Guid.Empty)
-            return new(false, ["原始設定格式或網卡身分無法確認。"]);
-        return new(false, ["完整還原與本機保護尚未完成實機驗證，不能安全修改網路。"]);
+             "原始設定的可還原範圍受支援類型限制，寫入前需先確認。"]);
     }
 
     private static NetworkInterface FindWifi(Guid id)

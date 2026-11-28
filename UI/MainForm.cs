@@ -42,7 +42,7 @@ public sealed class MainForm : Form
         AddStatus(layout, 2, "目前公網 IP", publicIp);
         AddStatus(layout, 3, "目前 DNS", dns);
         AddWide(layout, ipButton, 4); AddWide(layout, dnsButton, 5); AddWide(layout, restoreButton, 6);
-        safety.Text = "安全保護狀態：檢查中"; safety.Font = new Font(Font.FontFamily, 9); safety.Dock = DockStyle.Fill; safety.TextAlign = ContentAlignment.MiddleLeft;
+        safety.Text = "支援離線還原：檢查中"; safety.Font = new Font(Font.FontFamily, 9); safety.Dock = DockStyle.Fill; safety.TextAlign = ContentAlignment.MiddleLeft;
         layout.Controls.Add(safety, 0, 8); layout.SetColumnSpan(safety, 2);
         Controls.Add(layout);
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; MessageBox.Show(this, "操作仍在進行，請稍候再關閉。", "請稍候", MessageBoxButtons.OK, MessageBoxIcon.Information); } };
@@ -73,7 +73,7 @@ public sealed class MainForm : Form
     {
         SetBusy(true);
         try { await backend.InitializeAsync(); await RefreshStatusAsync(); }
-        catch (Exception e) { connection.Text = publicIp.Text = dns.Text = "未知"; safety.Text = "安全保護狀態：無法確認"; ShowError("初始化未完成", e); }
+        catch (Exception e) { connection.Text = publicIp.Text = dns.Text = "未知"; safety.Text = "支援離線還原：無法確認"; ShowError("初始化未完成", e); }
         finally { SetBusy(false); }
     }
     private async Task RefreshStatusAsync()
@@ -82,7 +82,7 @@ public sealed class MainForm : Form
         connection.Text = current.Connection;
         publicIp.Text = current.PublicIPv4 + (string.IsNullOrWhiteSpace(current.PublicIPv6) || current.PublicIPv6 == "未知" ? "" : "\r\nIPv6：" + current.PublicIPv6);
         dns.Text = current.Dns;
-        safety.Text = "安全保護狀態：" + current.Safety;
+        safety.Text = "支援離線還原：" + current.Safety;
     }
     private async Task RunOperationAsync(Func<Task<UiResult>> operation)
     {
@@ -112,7 +112,7 @@ public sealed class MainForm : Form
     }
     private async Task ChangePublicIpAsync()
     {
-        if (!ConfirmChange()) return;
+        if (MessageBox.Show(this, "程式將檢查路由器是否提供 UPnP 連線管理；若提供，會嘗試重新連線。這可能中斷家中所有設備及正在進行的遊戲，且公網 IP 不一定改變。\r\n\r\n請確認您有權管理這臺路由器，並同意執行此操作。", "確認更換公網 IP", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
         await RunOperationAsync(() => backend.ApplyAdvancedAsync("public-ip", null));
     }
     private async Task ShowSettingsAsync()
