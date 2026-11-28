@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Text.Json;
 using System.Windows.Forms;
+using SuperLulala.Backend;
 
 namespace SuperLulala.UI;
 
@@ -47,7 +48,21 @@ internal sealed class SettingsForm : Form
         var refreshLog = new Button { Text = "重新讀取紀錄", Dock = DockStyle.Top, Height = 40 };
         refreshLog.Click += async (_, _) => await InProgressAsync(async () => log.Text = await backend.GetLogAsync());
         records.Controls.Add(log); records.Controls.Add(refreshLog);
-        tabs.TabPages.AddRange([info, advanced, diagnostic, records]); Controls.Add(tabs);
+        var appSettings = new TabPage("程式設定") { Padding = new Padding(12) };
+        var autoUpdate = new CheckBox { Text = "每 30 秒自動檢查更新", AutoSize = true, Checked = UpdatePreferences.AutomaticCheckEnabled(), Location = new Point(20, 20) };
+        var updatingPreference = false;
+        autoUpdate.CheckedChanged += (_, _) =>
+        {
+            if (updatingPreference) return;
+            if (UpdatePreferences.SaveAutomaticCheck(autoUpdate.Checked)) return;
+            updatingPreference = true;
+            autoUpdate.Checked = !autoUpdate.Checked;
+            updatingPreference = false;
+            MessageBox.Show(this, "無法儲存更新設定，請稍後再試。", "設定未儲存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        };
+        appSettings.Controls.Add(autoUpdate);
+        appSettings.Controls.Add(new Label { Text = "程式開啟時檢查；發現新版會先顯示內容，確認後才更新。", AutoSize = true, Location = new Point(20, 60) });
+        tabs.TabPages.AddRange([info, advanced, diagnostic, records, appSettings]); Controls.Add(tabs);
         FormClosing += (_, e) => { if (busy && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; MessageBox.Show(this, "操作仍在進行，請稍候再關閉。", "請稍候", MessageBoxButtons.OK, MessageBoxIcon.Information); } };
         Shown += async (_, _) => await InProgressAsync(async () => log.Text = await backend.GetLogAsync());
     }

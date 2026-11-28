@@ -18,8 +18,6 @@ internal static class AdvancedIpOperations
 
     internal static async Task<UiResult> ApplyAsync(OriginalConfigurationSnapshot original, string operation, string? value)
     {
-        if (operation == "wifi-reconnect")
-            return new(false, "目前無法確認重新連線後能安全恢復目前的 Wi-Fi，未執行重新連線。");
         if (operation is not ("dhcp-renew" or "automatic-ip" or "custom-ip"))
             return new(false, "不支援此項操作，未變更網路設定。");
         StaticPlan? target = null;
@@ -43,7 +41,7 @@ internal static class AdvancedIpOperations
             if (operation == "dhcp-renew" && !IsDhcp(before))
                 return new(false, "目前 IPv4 並非自動取得，無法更新 DHCP 租約；未變更網路設定。");
         }
-        catch (Exception) { return new(false, "無法確認原始設定或目前網卡狀態，未變更網路設定。"); }
+        catch (Exception error) { return new(false, NetworkSafetyService.Explain(error, "無法確認原始設定或目前網卡狀態，未變更網路設定。")); }
 
         try
         {

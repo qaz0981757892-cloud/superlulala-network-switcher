@@ -15,6 +15,7 @@ internal static class Program
                 return NetworkSafetyService.RunGuard(transactionId.ToString("N"));
             return 1;
         }
+        if (ApplicationUpdater.TryStartNewerVersion()) return 0;
         using var instance = new Mutex(true, @"Local\SuperLulalaNetworkSwitcher", out var firstInstance);
         if (!firstInstance)
         {

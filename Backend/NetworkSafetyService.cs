@@ -7,11 +7,17 @@ using SuperLulala.UI;
 
 namespace SuperLulala.Backend;
 
+internal sealed record WifiDetectionResult(NetworkInterface? Adapter, string Reason);
+
 public sealed class NetworkSafetyService : IUiBackend
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(5) };
     private readonly SemaphoreSlim operation = new(1, 1);
     private readonly BaselineStore baseline = BaselineStore.Create();
+    private readonly object routerLock = new();
+    private Guid routerAdapter;
+    private DateTimeOffset routerStarted;
+    private Task<RouterDiscoveryResult>? routerTask;
     private static string[] Addresses(IEnumerable<IPAddress> addresses) => addresses.Select(a => a.ToString()).ToArray();
 
     private static string RunPowerShell(string script)
@@ -21,46 +27,95 @@ public sealed class NetworkSafetyService : IUiBackend
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) }) p.ArgumentList.Add(arg);
         using var child = Process.Start(p) ?? throw new InvalidOperationException("無法偵測網路。");
         var stdout = child.StandardOutput.ReadToEndAsync(); var stderr = child.StandardError.ReadToEndAsync();
-        if (!child.WaitForExit(7000)) { try { child.Kill(true); } catch { } throw new TimeoutException("網路偵測逾時。"); }
+        if (!child.WaitForExit(15000)) { try { child.Kill(true); } catch { } throw new TimeoutException("網路偵測逾時。"); }
         Task.WaitAll(stdout, stderr);
         if (child.ExitCode != 0) throw new InvalidOperationException("無法偵測網路。");
         return stdout.Result.Trim();
     }
 
-    private static NetworkInterface? ActiveWifi()
+    private static NetworkInterface? ActiveWifi() => DetectActiveWifi().Adapter;
+
+    internal static WifiDetectionResult DetectActiveWifi()
     {
         const string script = """
             $ErrorActionPreference='Stop'
-            $family='IPv4'
-            $routes=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
-            if ($routes.Count -eq 0) { $family='IPv6'; $routes=@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue) }
-            $candidates=@($routes | ForEach-Object {
-                $i=Get-NetIPInterface -AddressFamily $family -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
-                if ($null -ne $i -and $i.ConnectionState -eq 'Connected') {
-                    [PSCustomObject]@{ idx=[int]$_.InterfaceIndex; cost=([int]$_.RouteMetric+[int]$i.InterfaceMetric) }
+            [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false
+            try { $physical=@(Get-NetAdapter -IncludeHidden -Physical -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { [int]$_.ifIndex }) }
+            catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $physical=@() } else { throw } }
+            $candidates=[Collections.Generic.List[object]]::new()
+            foreach ($definition in @(@{Family='IPv4'; Prefix='0.0.0.0/0'}, @{Family='IPv6'; Prefix='::/0'})) {
+                $family=$definition.Family
+                try { $routes=@(Get-NetRoute -AddressFamily $family -DestinationPrefix $definition.Prefix -PolicyStore ActiveStore -ErrorAction Stop) }
+                catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $routes=@() } else { throw } }
+                foreach ($route in $routes) {
+                    try { $ip=@(Get-NetIPInterface -AddressFamily $family -InterfaceIndex $route.InterfaceIndex -PolicyStore ActiveStore -ErrorAction Stop) }
+                    catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { continue } else { throw } }
+                    if ($ip.Count -ne 1) { throw 'interface information is ambiguous' }
+                    $idx=[int]$route.InterfaceIndex
+                    $candidates.Add([PSCustomObject]@{ Family=$family; Index=$idx; Cost=([long]$route.RouteMetric+[long]$ip[0].InterfaceMetric); Connected=($ip[0].ConnectionState -eq 'Connected'); Physical=($physical -contains $idx) })
                 }
-            } | Sort-Object cost)
-            if ($candidates.Count -eq 0 -or ($candidates.Count -gt 1 -and $candidates[0].cost -eq $candidates[1].cost)) { exit 2 }
-            $index=$candidates[0].idx
-            $adapter=Get-NetAdapter -InterfaceIndex $index -Physical -ErrorAction Stop
-            if ($adapter.Status -ne 'Up') { exit 2 }
-            Write-Output "$family|$index"
+            }
+            $observation=[PSCustomObject]@{ Candidates=@($candidates.ToArray()); PhysicalIndexes=@($physical) }
+            ConvertTo-Json -InputObject $observation -Compress -Depth 4
             """;
-        int index; string family;
+        WifiRouteObservation observation;
         try
         {
-            var parts = RunPowerShell(script).Split('|');
-            if (parts.Length != 2 || (parts[0] != "IPv4" && parts[0] != "IPv6") || !int.TryParse(parts[1], out index)) return null;
-            family = parts[0];
+            var json = RunPowerShell(script);
+            observation = WifiRouteSelector.ObserveJson(json);
         }
-        catch { return null; }
+        catch (TimeoutException) { return new(null, "讀取 Windows 網路資訊逾時，請重新偵測。"); }
+        catch { return new(null, "無法讀取 Windows 網路資訊，請重新偵測。"); }
+        var selected = observation.Route;
+        if (selected.Kind == WifiRouteSelectionKind.NoRoute) return DetectOnlyConnectedWifi(selected, observation.PhysicalIndexes);
+        if (selected.Kind == WifiRouteSelectionKind.Ambiguous) return new(null, "多張網卡的主要路由優先順序相同，無法安全確認目前使用的 Wi-Fi。");
+        if (selected.Kind != WifiRouteSelectionKind.Selected) return new(null, "Windows 網路路由資訊不完整，無法確認目前使用的 Wi-Fi。");
+        if (!selected.Physical) return new(null, "主要網路路由並非可確認的實體 Wi-Fi，未變更網路設定。");
         try
         {
-            var adapters = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 && n.OperationalStatus == OperationalStatus.Up && (family == "IPv4" ? n.GetIPProperties().GetIPv4Properties()?.Index : n.GetIPProperties().GetIPv6Properties()?.Index) == index && Guid.TryParse(n.Id, out _)).ToArray();
-            if (adapters.Length != 1 || WlanAssociation.GetState(adapters[0].Id) != WlanAssociationState.Connected) return null;
-            return adapters[0];
+            var adapters = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 && n.OperationalStatus == OperationalStatus.Up && (selected.Family == "IPv4" ? n.GetIPProperties().GetIPv4Properties()?.Index : n.GetIPProperties().GetIPv6Properties()?.Index) == selected.Index && Guid.TryParse(n.Id, out _)).ToArray();
+            if (adapters.Length != 1) return new(null, "主要網路路由並非可確認的實體 Wi-Fi，未變更網路設定。");
+            if (WlanAssociation.GetState(adapters[0].Id) != WlanAssociationState.Connected)
+                return new(null, "無法確認 Wi-Fi 已關聯；請確認無線連線並重新偵測。");
+            return new(adapters[0], "已辨識 Wi-Fi 網卡。");
         }
-        catch { return null; }
+        catch { return new(null, "無法讀取 Wi-Fi 網卡狀態，請重新偵測。"); }
+    }
+
+    // A broken DHCP lease can remove all default routes while Wi-Fi remains
+    // associated. In that case only a uniquely identified physical WLAN may be
+    // used; any unknown or additional associated WLAN is treated as ambiguous.
+    private static WifiDetectionResult DetectOnlyConnectedWifi(WifiRouteSelection routes, IReadOnlyCollection<int> physicalIndexes)
+    {
+        try
+        {
+            var adapters = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(x => x.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 && x.OperationalStatus == OperationalStatus.Up).ToArray();
+            var candidates = new List<OfflineWifiCandidate>();
+            foreach (var adapter in adapters)
+            {
+                if (!Guid.TryParse(adapter.Id, out var id) || id == Guid.Empty)
+                    return new(null, "無法確認已啟用無線網卡的識別資料。");
+                var properties = adapter.GetIPProperties();
+                int? ipv4 = null, ipv6 = null;
+                try { ipv4 = properties.GetIPv4Properties()?.Index; } catch { }
+                try { ipv6 = properties.GetIPv6Properties()?.Index; } catch { }
+                if (ipv4 is null && ipv6 is null)
+                    return new(null, "無法確認已啟用無線網卡的介面索引。");
+                var physical = (ipv4 is int a && physicalIndexes.Contains(a)) || (ipv6 is int b && physicalIndexes.Contains(b));
+                candidates.Add(new(id, physical, true, true, physical ? WlanAssociation.GetState(id) : WlanAssociationState.Disconnected));
+            }
+            var result = WifiRouteSelector.SelectOffline(routes, candidates);
+            if (result.Kind == OfflineWifiSelectionKind.Unknown)
+                return new(null, "沒有可用的預設路由，且無法確認所有實體 Wi-Fi 的關聯狀態。");
+            if (result.Kind == OfflineWifiSelectionKind.Ambiguous)
+                return new(null, "沒有可用的預設路由，且多張實體 Wi-Fi 已關聯，無法安全選擇網卡。");
+            if (result.Kind != OfflineWifiSelectionKind.Selected)
+                return new(null, "沒有可用的預設路由，也沒有可確認已關聯的實體 Wi-Fi 網卡。");
+            var match = adapters.Single(x => Guid.TryParse(x.Id, out var id) && id == result.Id);
+            return new(match, "已辨識唯一已關聯的實體 Wi-Fi；目前沒有可用的預設路由。");
+        }
+        catch { return new(null, "沒有可用的預設路由，且無法讀取 Wi-Fi 網卡狀態。"); }
     }
 
     private OriginalConfigurationSnapshot EnsureBaseline(NetworkInterface wifi)
@@ -99,11 +154,13 @@ public sealed class NetworkSafetyService : IUiBackend
 
     public async Task<UiStatus> GetStatusAsync()
     {
-        var wifi = await Task.Run(ActiveWifi);
         var v4 = PublicAddressAsync("https://api.ipify.org", AddressFamily.InterNetwork);
         var v6 = PublicAddressAsync("https://api6.ipify.org", AddressFamily.InterNetworkV6);
-        var router = wifi == null ? null : RouterDiscovery.DiscoverAsync(Guid.Parse(wifi.Id));
+        var detection = await Task.Run(DetectActiveWifi);
+        var wifi = detection.Adapter;
+        var router = wifi == null ? null : CachedRouterDiscovery(Guid.Parse(wifi.Id));
         var restoreState = "尚未保存原始設定";
+        var baselineDetail = "";
         try
         {
             if (!baseline.Exists() && wifi != null) await Task.Run(() => EnsureBaseline(wifi));
@@ -115,16 +172,32 @@ public sealed class NetworkSafetyService : IUiBackend
                     ? "已保存，屬於另一張 Wi-Fi 網卡" : "原始設定已保存";
             }
         }
-        catch { restoreState = "原始設定無法保存或驗證"; }
-        var dns = "未知"; var details = "無法確認目前使用中的 Wi-Fi 網卡；不會修改任何網卡。";
+        catch (Exception error) { restoreState = "原始設定無法保存或驗證"; baselineDetail = Explain(error, "無法完整讀取或驗證原始網路設定，暫停會修改 IP 或 DNS 的操作。"); }
+        var dns = "未知"; var details = detection.Reason + " 不會修改任何網卡。";
         if (wifi != null)
         {
             var p = wifi.GetIPProperties();
             dns = p.DnsAddresses.Count == 0 ? "未知" : string.Join("、", Addresses(p.DnsAddresses));
-            details = $"介面：{wifi.Name}\r\n狀態：Wi-Fi 已關聯；外網連線狀態未知\r\n公網 IP：系統出口查詢結果，尚未確認屬於此 Wi-Fi\r\n區域網路 IP：{string.Join("、", p.UnicastAddresses.Select(x => $"{x.Address}/{x.PrefixLength}"))}\r\n預設閘道：{string.Join("、", Addresses(p.GatewayAddresses.Select(g => g.Address)))}\r\nDNS：{dns}\r\nIPv4 DHCP：{(p.GetIPv4Properties()?.IsDhcpEnabled == true ? "開啟" : "未開啟或未知")}\r\n{(await router!).ToDisplayText()}";
+            var routerDetails = router!.IsCompletedSuccessfully ? router.Result.ToDisplayText() : "路由器資訊偵測中；請稍後重新偵測網路。";
+            details = $"介面：{wifi.Name}\r\n狀態：Wi-Fi 已關聯；外網連線狀態未知\r\n公網 IP：系統出口查詢結果，尚未確認屬於此 Wi-Fi\r\n區域網路 IP：{string.Join("、", p.UnicastAddresses.Select(x => $"{x.Address}/{x.PrefixLength}"))}\r\n預設閘道：{string.Join("、", Addresses(p.GatewayAddresses.Select(g => g.Address)))}\r\nDNS：{dns}\r\nIPv4 DHCP：{(p.GetIPv4Properties()?.IsDhcpEnabled == true ? "開啟" : "未開啟或未知")}\r\n{routerDetails}";
         }
+        if (!string.IsNullOrEmpty(baselineDetail)) details += "\r\n原始設定：" + baselineDetail;
         return new UiStatus(wifi == null ? "無法確認 Wi-Fi" : "Wi-Fi 已關聯；外網狀態未知", await v4, await v6, dns, details,
             restoreState);
+    }
+
+    private Task<RouterDiscoveryResult> CachedRouterDiscovery(Guid id)
+    {
+        lock (routerLock)
+        {
+            if (routerTask == null || routerAdapter != id || DateTimeOffset.UtcNow - routerStarted > TimeSpan.FromMinutes(1))
+            {
+                routerAdapter = id;
+                routerStarted = DateTimeOffset.UtcNow;
+                routerTask = RouterDiscovery.DiscoverAsync(id);
+            }
+            return routerTask;
+        }
     }
 
     private static string DescribeDns(DnsSnapshot s)
@@ -133,7 +206,7 @@ public sealed class NetworkSafetyService : IUiBackend
         return $"IPv4：{Describe(s.Ipv4)}；IPv6：{Describe(s.Ipv6)}";
     }
 
-    private static string Explain(Exception error, string fallback) => error.Message switch
+    internal static string Explain(Exception error, string fallback) => error.Message switch
     {
         "原始 IPv4 混用自動取得與手動設定，無法安全還原。" => error.Message,
         "原始 IPv4 設定過於複雜，無法安全還原。" => error.Message,
@@ -149,6 +222,11 @@ public sealed class NetworkSafetyService : IUiBackend
         "手動 IPv6 DNS 含鏈路本機位址或範圍識別碼，無法安全還原。" => error.Message,
         "目前 Wi-Fi 並非首次記錄的網卡，未變更設定。" => error.Message,
         "原始網卡已變更或無法確認身分，未套用設定。" => error.Message,
+        "無法辨識 IPv4 介面。" => "無法讀取此 Wi-Fi 的 IPv4 設定，未變更網路。",
+        "無法辨識 IPv6 介面。" => "無法讀取此 Wi-Fi 的 IPv6 設定，為確保能還原而未變更網路。",
+        "此網卡使用加密 DNS 或設定檔專屬 DNS；目前無法完整保存並還原這些設定，因此未修改 DNS。" => error.Message,
+        "此網卡的目前 DNS 具有加密 DNS 相關設定；目前無法完整保存並還原這些設定，因此未修改 DNS。" => error.Message,
+        "無法確認此網卡的 DNS 進階設定，為避免無法還原，未修改 DNS。" => error.Message,
         _ => fallback
     };
 
@@ -158,8 +236,9 @@ public sealed class NetworkSafetyService : IUiBackend
         var began = false;
         try
         {
-            var wifi = await Task.Run(ActiveWifi);
-            if (wifi == null) return new(false, "無法確認正在使用的 Wi-Fi 網卡，未修改 DNS。請在設定中重新偵測。");
+            var detection = await Task.Run(DetectActiveWifi);
+            var wifi = detection.Adapter;
+            if (wifi == null) return new(false, detection.Reason + " 未修改 DNS，請在設定中重新偵測。");
             var id = Guid.Parse(wifi.Id);
             if (!DnsPolicyGuard.CanSafelyChange(id, out var dnsReason)) return new(false, dnsReason);
             var saved = await Task.Run(() => EnsureBaseline(wifi));
@@ -224,8 +303,15 @@ public sealed class NetworkSafetyService : IUiBackend
         var began = false;
         try
         {
-            var wifi = await Task.Run(ActiveWifi);
-            if (wifi == null) return new(false, "無法確認正在使用的 Wi-Fi 網卡，未變更網路設定。請重新偵測。");
+            var detection = await Task.Run(DetectActiveWifi);
+            var wifi = detection.Adapter;
+            if (wifi == null) return new(false, detection.Reason + " 未變更網路設定，請重新偵測。");
+            if (operationName == "wifi-reconnect")
+            {
+                var reconnect = await WifiReconnect.RunAsync(Guid.Parse(wifi.Id));
+                ActivityLog.Write("Wi-Fi 重新連線：" + reconnect.Message);
+                return reconnect;
+            }
             var original = await Task.Run(() => EnsureBaseline(wifi));
             await Task.Run(() => IpConfiguration.ValidateTarget(original));
             if (operationName != "public-ip")

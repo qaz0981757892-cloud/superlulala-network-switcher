@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Windows.Forms;
+using SuperLulala.Backend;
 
 namespace SuperLulala.UI;
 
@@ -7,9 +8,12 @@ public sealed class MainForm : Form
 {
     private readonly IUiBackend backend;
     private readonly Label connection = ValueLabel(), publicIp = ValueLabel(), dns = ValueLabel(), safety = ValueLabel();
-    private readonly Button ipButton = ActionButton("更換 IP"), dnsButton = ActionButton("更換 DNS"), restoreButton = ActionButton("恢復原始設定"), settingsButton = ActionButton("⚙");
+    private readonly Button ipButton = ActionButton("更換 IP"), dnsButton = ActionButton("更換 DNS"), restoreButton = ActionButton("恢復原始設定"), updateButton = ActionButton("檢查並更新"), settingsButton = ActionButton("⚙");
     private UiStatus? current;
     private bool busy;
+    private bool checkingUpdates;
+    private string? dismissedUpdate;
+    private readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 30_000 };
 
     public MainForm(IUiBackend backend)
     {
@@ -18,8 +22,8 @@ public sealed class MainForm : Form
         Font = new Font("Microsoft JhengHei UI", 10f);
         BackColor = Color.FromArgb(247, 249, 252);
         ForeColor = Color.FromArgb(30, 41, 59);
-        ClientSize = new Size(540, 560);
-        MinimumSize = new Size(520, 560);
+        ClientSize = new Size(540, 610);
+        MinimumSize = new Size(520, 610);
         StartPosition = FormStartPosition.CenterScreen;
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(32, 25, 32, 20), ColumnCount = 2, RowCount = 10 };
@@ -32,7 +36,7 @@ public sealed class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         var title = new Label { Text = "超級嚕啦啦換網路版", Font = new Font(Font.FontFamily, 16, FontStyle.Bold), AutoSize = true, Anchor = AnchorStyles.Left };
         layout.Controls.Add(title, 0, 0);
@@ -41,7 +45,7 @@ public sealed class MainForm : Form
         AddStatus(layout, 1, "目前網路連線狀態", connection);
         AddStatus(layout, 2, "目前公網 IP", publicIp);
         AddStatus(layout, 3, "目前 DNS", dns);
-        AddWide(layout, ipButton, 4); AddWide(layout, dnsButton, 5); AddWide(layout, restoreButton, 6);
+        AddWide(layout, ipButton, 4); AddWide(layout, dnsButton, 5); AddWide(layout, restoreButton, 6); AddWide(layout, updateButton, 7);
         safety.Text = "支援離線還原：檢查中"; safety.Font = new Font(Font.FontFamily, 9); safety.Dock = DockStyle.Fill; safety.TextAlign = ContentAlignment.MiddleLeft;
         layout.Controls.Add(safety, 0, 8); layout.SetColumnSpan(safety, 2);
         Controls.Add(layout);
@@ -51,6 +55,9 @@ public sealed class MainForm : Form
         restoreButton.Click += async (_, _) => await RestoreAsync();
         ipButton.Click += async (_, _) => await ChangePublicIpAsync();
         settingsButton.Click += async (_, _) => await ShowSettingsAsync();
+        updateButton.Click += async (_, _) => await UpdateAsync();
+        updateTimer.Tick += async (_, _) => await CheckAutomaticallyAsync();
+        FormClosed += (_, _) => updateTimer.Dispose();
     }
 
     private static Label ValueLabel() => new() { AutoEllipsis = true, Dock = DockStyle.Fill, Text = "偵測中…", Font = new Font("Microsoft JhengHei UI", 11, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
@@ -66,15 +73,16 @@ public sealed class MainForm : Form
     private void SetBusy(bool value)
     {
         busy = value;
-        ipButton.Enabled = dnsButton.Enabled = restoreButton.Enabled = settingsButton.Enabled = !value;
+        ipButton.Enabled = dnsButton.Enabled = restoreButton.Enabled = updateButton.Enabled = settingsButton.Enabled = !value;
         UseWaitCursor = value;
     }
     private async Task StartupAsync()
     {
         SetBusy(true);
-        try { await backend.InitializeAsync(); await RefreshStatusAsync(); }
+        try { await RefreshStatusAsync(); }
         catch (Exception e) { connection.Text = publicIp.Text = dns.Text = "未知"; safety.Text = "支援離線還原：無法確認"; ShowError("初始化未完成", e); }
         finally { SetBusy(false); }
+        if (!IsDisposed) { updateTimer.Start(); if (UpdatePreferences.AutomaticCheckEnabled()) _ = CheckAutomaticallyAsync(); }
     }
     private async Task RefreshStatusAsync()
     {
@@ -98,6 +106,53 @@ public sealed class MainForm : Form
         finally { SetBusy(false); }
     }
     private void ShowError(string title, Exception e) => MessageBox.Show(this, "作業發生錯誤，請稍後再試並查看操作紀錄。", title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    private async Task UpdateAsync()
+    {
+        if (busy) return;
+        SetBusy(true);
+        updateButton.Text = "正在檢查更新…";
+        try
+        {
+            var check = await ApplicationUpdater.CheckAsync();
+            if (!check.Available || check.Update is null)
+            {
+                MessageBox.Show(this, check.Message, "程式更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            await ConfirmAndStartUpdateAsync(check.Update);
+        }
+        catch { MessageBox.Show(this, "無法檢查或下載更新，請稍後再試。", "更新未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        finally { if (!IsDisposed) { updateButton.Text = "檢查並更新"; SetBusy(false); } }
+    }
+    private async Task CheckAutomaticallyAsync()
+    {
+        if (checkingUpdates || busy || !UpdatePreferences.AutomaticCheckEnabled()) return;
+        checkingUpdates = true;
+        try
+        {
+            var check = await ApplicationUpdater.CheckAsync();
+            if (IsDisposed || !Visible || busy || !UpdatePreferences.AutomaticCheckEnabled() || !check.Available || check.Update is null || check.Update.Version == dismissedUpdate) return;
+            dismissedUpdate = check.Update.Version;
+            SetBusy(true);
+            try { await ConfirmAndStartUpdateAsync(check.Update); }
+            finally { if (!IsDisposed) { updateButton.Text = "檢查並更新"; SetBusy(false); } }
+        }
+        catch { /* Automatic checking must not prevent normal or offline use. */ }
+        finally { checkingUpdates = false; }
+    }
+    private async Task ConfirmAndStartUpdateAsync(UpdateInfo update)
+    {
+        using var dialog = new UpdateConfirmationDialog(update);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        updateButton.Text = "正在下載更新…";
+        var result = await ApplicationUpdater.DownloadAndStartAsync(update);
+        if (!result.Started)
+        {
+            MessageBox.Show(this, result.Message, "更新未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        Application.Exit();
+    }
     private bool ConfirmChange() => MessageBox.Show(this, "變更網路設定可能短暫中斷連線，正在進行的遊戲可能掉線。是否繼續？", "確認網路變更", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
     private async Task ChooseDnsAsync()
     {
@@ -121,8 +176,6 @@ public sealed class MainForm : Form
         SetBusy(true);
         try
         {
-            try { await RefreshStatusAsync(); }
-            catch { /* Keep the settings window accessible so detection can be retried. */ }
             using var dialog = new SettingsForm(backend, current ?? new UiStatus("未知", "未知", "未知", "未知", "偵測未完成，請使用重新偵測網路。", "無法確認"), ConfirmChange);
             dialog.ShowDialog(this);
             try { await RefreshStatusAsync(); } catch { }
